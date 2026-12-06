@@ -65,11 +65,18 @@ impl std::fmt::Display for DisconnectReason {
     }
 }
 
-pub fn parse_disconnect_message(payload: &[u8]) -> Option<DisconnectReason> {
-    let mut dec = snap::raw::Decoder::new();
-    let message = dec.decompress_vec(payload).ok()?;
+// Snappy compression only applies once both sides have exchanged HELLO, so a
+// disconnect sent in place of HELLO arrives as plain RLP.
+pub fn parse_disconnect_message(payload: &[u8], compressed: bool) -> Option<DisconnectReason> {
+    let decompressed;
+    let message = if compressed {
+        decompressed = snap::raw::Decoder::new().decompress_vec(payload).ok()?;
+        &decompressed[..]
+    } else {
+        payload
+    };
 
-    let r = rlp::Rlp::new(&message);
+    let r = rlp::Rlp::new(message);
     if !r.is_list() || r.is_empty() {
         return None;
     }
@@ -294,5 +301,26 @@ pub fn parse_hello_message(payload: &[u8]) -> HelloMessage {
         capabilities,
         port,
         id,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_disconnect_uncompressed_and_compressed() {
+        // [0x04] = TooManyPeers
+        let plain = rlp::encode_list(&[0x04_u8]).to_vec();
+        assert_eq!(
+            parse_disconnect_message(&plain, false),
+            Some(DisconnectReason::TooManyPeers)
+        );
+
+        let compressed = snap::raw::Encoder::new().compress_vec(&plain).unwrap();
+        assert_eq!(
+            parse_disconnect_message(&compressed, true),
+            Some(DisconnectReason::TooManyPeers)
+        );
     }
 }

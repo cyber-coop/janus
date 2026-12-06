@@ -399,7 +399,7 @@ async fn handle_incoming_connection(
 
     if uncrypted_body[0] == 0x01 {
         // we have a disconnect message unfortunately
-        let reason = message::parse_disconnect_message(&uncrypted_body[1..])
+        let reason = message::parse_disconnect_message(&uncrypted_body[1..], false)
             .unwrap_or(message::DisconnectReason::Unknown(0xFF));
         trace!("Disconnect: {}", reason);
         return Err(errors::Errors::Disconnect(reason));
@@ -430,7 +430,7 @@ async fn handle_incoming_connection(
     info!("Handling STATUS message");
     let uncrypted_body = utils::read_message(stream, &mut ingress_mac, &mut ingress_aes).await?;
     if uncrypted_body[0] == 0x01 {
-        let reason = message::parse_disconnect_message(&uncrypted_body[1..])
+        let reason = message::parse_disconnect_message(&uncrypted_body[1..], true)
             .unwrap_or(message::DisconnectReason::Unknown(0xFF));
         trace!("Disconnect: {}", reason);
 
@@ -598,7 +598,7 @@ async fn handle_outgoing_connection(
 
     if uncrypted_body[0] == 0x01 {
         // we have a disconnect message unfortunately
-        let reason = message::parse_disconnect_message(&uncrypted_body[1..])
+        let reason = message::parse_disconnect_message(&uncrypted_body[1..], false)
             .unwrap_or(message::DisconnectReason::Unknown(0xFF));
         trace!("Disconnect: {}", reason);
         return Err(errors::Errors::Disconnect(reason));
@@ -714,7 +714,7 @@ async fn handle_outgoing_connection(
 
     if uncrypted_body[0] == 0x01 {
         // we have a disconnect message unfortunately
-        let reason = message::parse_disconnect_message(&uncrypted_body[1..])
+        let reason = message::parse_disconnect_message(&uncrypted_body[1..], true)
             .unwrap_or(message::DisconnectReason::Unknown(0xFF));
         trace!("Disconnect: {}", reason);
         return Err(errors::Errors::Disconnect(reason));
