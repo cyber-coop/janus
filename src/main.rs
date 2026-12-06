@@ -5,7 +5,6 @@ use sha3::Digest;
 use sha3::Keccak256;
 use sqlx::PgPool;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
-use std::error::Error;
 use std::net::Ipv6Addr;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::time::Duration;
@@ -20,6 +19,7 @@ use tracing::trace;
 use tracing::warn;
 
 use janus::config;
+use janus::errors;
 use janus::message;
 use janus::utils;
 
@@ -213,7 +213,7 @@ async fn main() {
                     if let Err(err) =
                         handle_outgoing_connection(&mut stream, &pool, entry.id.as_bytes()).await
                     {
-                        info!("Failed to get the STATUS message from node : {}", err);
+                        log_connection_error(&err);
                     };
                 });
             }
@@ -254,7 +254,7 @@ async fn main() {
                         handle_incoming_connection(&mut socket, &pool, &secret_key.secret_bytes())
                             .await
                     {
-                        info!("Failed to handle connection request : {}", err.to_string());
+                        log_connection_error(&err);
                     };
                 });
 
@@ -300,6 +300,28 @@ async fn main() {
     info!("Shutdown complete");
 }
 
+// Subprotocol-specific disconnects (0x10) are the one case that most likely
+// points at a bug in our own code rather than expected peer behavior, so they
+// get bumped to error! while everything else stays at its usual quiet level.
+fn log_connection_error(err: &errors::Errors) {
+    match err {
+        errors::Errors::Disconnect(message::DisconnectReason::SubprotocolError) => {
+            error!("{}", err);
+        }
+        errors::Errors::Disconnect(_)
+        | errors::Errors::TimeOut
+        | errors::Errors::UnreachableNode => {
+            trace!("{}", err);
+        }
+        errors::Errors::EIP8Error
+        | errors::Errors::UnexpectedMessage(_)
+        | errors::Errors::UnreadablePayload(_)
+        | errors::Errors::Other(_) => {
+            warn!("{}", err);
+        }
+    }
+}
+
 #[tracing::instrument(
     skip(stream, pool, private_key),
     fields(remote_id = tracing::field::Empty, ip = tracing::field::Empty, client = tracing::field::Empty, eth_version = tracing::field::Empty, network_id = tracing::field::Empty)
@@ -308,7 +330,7 @@ async fn handle_incoming_connection(
     stream: &mut TcpStream,
     pool: &PgPool,
     private_key: &[u8],
-) -> Result<(), Box<dyn Error>> {
+) -> Result<(), errors::Errors> {
     let peer_addr = stream.peer_addr().expect("to have a peer address");
     let peer_addr = SocketAddr::new(peer_addr.ip().to_canonical(), peer_addr.port());
     let span = tracing::Span::current();
@@ -324,7 +346,8 @@ async fn handle_incoming_connection(
     // Handle auth eip8 message
     let (payload, shared_mac_data) = utils::read_auth_eip8(stream).await?;
     let (remote_id, remote_nonce, ephemeral_shared_secret) =
-        utils::verify_auth_eip8(&payload, &shared_mac_data, private_key, &ephemeral_privkey)?;
+        utils::verify_auth_eip8(&payload, &shared_mac_data, private_key, &ephemeral_privkey)
+            .map_err(|_| errors::Errors::EIP8Error)?;
     span.record("remote_id", hex::encode(&remote_id[0..6]));
 
     // Send Ack message
@@ -372,27 +395,20 @@ async fn handle_incoming_connection(
     let _ = utils::send_message(payload, stream, &mut egress_mac, &mut egress_aes).await;
 
     // Handle HELLO
-    let uncrypted_body = match utils::read_message(stream, &mut ingress_mac, &mut ingress_aes).await
-    {
-        Ok(ub) => ub,
-        Err(err) => {
-            return Err(format!("{:?}", err).into());
-        }
-    };
+    let uncrypted_body = utils::read_message(stream, &mut ingress_mac, &mut ingress_aes).await?;
 
     if uncrypted_body[0] == 0x01 {
         // we have a disconnect message unfortunately
         let reason = message::parse_disconnect_message(&uncrypted_body[1..])
-            .map(message::disconnect_reason_str)
-            .unwrap_or("Unknown disconnect reason");
+            .unwrap_or(message::DisconnectReason::Unknown(0xFF));
         trace!("Disconnect: {}", reason);
-        return Err("Received disconnect message".into());
+        return Err(errors::Errors::Disconnect(reason));
     }
 
     // Should be HELLO
     if uncrypted_body[0] != 0x80 {
         trace!("message received is not HELLO");
-        return Err("First message should be Hello".into());
+        return Err(errors::Errors::UnexpectedMessage(uncrypted_body[0]));
     }
 
     let hello = message::parse_hello_message(&uncrypted_body[1..]);
@@ -412,21 +428,13 @@ async fn handle_incoming_connection(
     span.record("eth_version", version);
 
     info!("Handling STATUS message");
-    let uncrypted_body = match utils::read_message(stream, &mut ingress_mac, &mut ingress_aes).await
-    {
-        Ok(body) => body,
-        Err(err) => {
-            trace!("Fail to read STATUS message");
-            return Err(err);
-        }
-    };
+    let uncrypted_body = utils::read_message(stream, &mut ingress_mac, &mut ingress_aes).await?;
     if uncrypted_body[0] == 0x01 {
         let reason = message::parse_disconnect_message(&uncrypted_body[1..])
-            .map(message::disconnect_reason_str)
-            .unwrap_or("Unknown disconnect reason");
+            .unwrap_or(message::DisconnectReason::Unknown(0xFF));
         trace!("Disconnect: {}", reason);
 
-        return Err("Disconnected peer".into());
+        return Err(errors::Errors::Disconnect(reason));
     }
 
     let (network_id, fork_id, genesis) = if version >= 69 {
@@ -434,7 +442,9 @@ async fn handle_incoming_connection(
             Ok(status) => status,
             Err(err) => {
                 warn!("Fail to parse STATUS eth/69 : {}", err);
-                return Err(err);
+                return Err(errors::Errors::UnreadablePayload(
+                    uncrypted_body[1..].to_vec(),
+                ));
             }
         };
 
@@ -458,7 +468,9 @@ async fn handle_incoming_connection(
             Ok(status) => status,
             Err(err) => {
                 warn!("Fail to parse STATUS eth/68 and lower : {}", err);
-                return Err(err);
+                return Err(errors::Errors::UnreadablePayload(
+                    uncrypted_body[1..].to_vec(),
+                ));
             }
         };
         info!("Found status {:?}", &status);
@@ -504,7 +516,7 @@ async fn handle_outgoing_connection(
     stream: &mut TcpStream,
     pool: &PgPool,
     remote_id: &[u8],
-) -> Result<(), Box<dyn Error>> {
+) -> Result<(), errors::Errors> {
     let span = tracing::Span::current();
     let peer_addr = stream.peer_addr().expect("to have a peer address");
     let peer_addr = SocketAddr::new(peer_addr.ip().to_canonical(), peer_addr.port());
@@ -531,23 +543,17 @@ async fn handle_outgoing_connection(
     // send the message
     info!("Sending EIP8 Auth message");
 
-    if let Err(err) = stream.write_all(&init_msg).await {
-        return Err(format!("Fail to send AUTH message : {}", err).into());
-    };
+    stream.write_all(&init_msg).await?;
 
     info!("waiting for answer...");
 
     // Read Ack
-    let (payload, shared_mac_data) = match utils::read_ack_message(stream).await {
-        Ok((payload, shared_mac_data)) => (payload, shared_mac_data),
-        Err(err) => {
-            return Err(format!("Fail to read ACK message : {}", err).into());
-        }
-    };
+    let (payload, shared_mac_data) = utils::read_ack_message(stream).await?;
 
     // Handle Ack
     info!("ACK message received");
-    let decrypted = utils::decrypt_message(&payload, &shared_mac_data, &private_key)?;
+    let decrypted = utils::decrypt_message(&payload, &shared_mac_data, &private_key)
+        .map_err(|_| errors::Errors::EIP8Error)?;
 
     // decode RPL data
     let rlp = rlp::Rlp::new(&decrypted);
@@ -588,27 +594,20 @@ async fn handle_outgoing_connection(
      *
      ******************/
 
-    let uncrypted_body = match utils::read_message(stream, &mut ingress_mac, &mut ingress_aes).await
-    {
-        Ok(ub) => ub,
-        Err(err) => {
-            return Err(format!("Failed to read Hello message : {}", err).into());
-        }
-    };
+    let uncrypted_body = utils::read_message(stream, &mut ingress_mac, &mut ingress_aes).await?;
 
     if uncrypted_body[0] == 0x01 {
         // we have a disconnect message unfortunately
         let reason = message::parse_disconnect_message(&uncrypted_body[1..])
-            .map(message::disconnect_reason_str)
-            .unwrap_or("Unknown disconnect reason");
+            .unwrap_or(message::DisconnectReason::Unknown(0xFF));
         trace!("Disconnect: {}", reason);
-        return Err("Received disconnect message".into());
+        return Err(errors::Errors::Disconnect(reason));
     }
 
     // Should be HELLO
     if uncrypted_body[0] != 0x80 {
         trace!("message received is not HELLO");
-        return Err("First message should be Hello".into());
+        return Err(errors::Errors::UnexpectedMessage(uncrypted_body[0]));
     }
     let hello_message = message::parse_hello_message(&uncrypted_body[1..]);
     span.record("client", &hello_message.client);
@@ -711,24 +710,19 @@ async fn handle_outgoing_connection(
      ******************/
 
     info!("Handling STATUS message");
-    let uncrypted_body = match utils::read_message(stream, &mut ingress_mac, &mut ingress_aes).await
-    {
-        Ok(ub) => ub,
-        Err(err) => {
-            return Err(format!("Failed to read STATUS message : {}", err).into());
-        }
-    };
+    let uncrypted_body = utils::read_message(stream, &mut ingress_mac, &mut ingress_aes).await?;
 
     if uncrypted_body[0] == 0x01 {
         // we have a disconnect message unfortunately
         let reason = message::parse_disconnect_message(&uncrypted_body[1..])
-            .map(message::disconnect_reason_str)
-            .unwrap_or("Unknown disconnect reason");
-        return Err(format!("DISCONNECT reason : {}", reason).into());
+            .unwrap_or(message::DisconnectReason::Unknown(0xFF));
+        trace!("Disconnect: {}", reason);
+        return Err(errors::Errors::Disconnect(reason));
     }
 
     let (their_network_id, their_fork_id, their_genesis) = if version >= 69 {
-        let their_status = message::parse_eth69_status_message(&uncrypted_body[1..])?;
+        let their_status = message::parse_eth69_status_message(&uncrypted_body[1..])
+            .map_err(|_| errors::Errors::UnreadablePayload(uncrypted_body[1..].to_vec()))?;
         info!("network_id = {:?}", &their_status.network_id);
 
         (
@@ -737,7 +731,8 @@ async fn handle_outgoing_connection(
             their_status.genesis,
         )
     } else {
-        let their_status = message::parse_status_message(&uncrypted_body[1..])?;
+        let their_status = message::parse_status_message(&uncrypted_body[1..])
+            .map_err(|_| errors::Errors::UnreadablePayload(uncrypted_body[1..].to_vec()))?;
         info!("network_id = {:?}", &their_status.network_id);
 
         (

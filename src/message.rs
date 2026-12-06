@@ -4,7 +4,68 @@ const BASE_PROTOCOL_OFFSET: u8 = 16;
 pub const BASE_PROTOCOL_VERSION: u32 = 5;
 
 // https://github.com/ethereum/devp2p/blob/master/rlpx.md#disconnect-0x01
-pub fn parse_disconnect_message(payload: &[u8]) -> Option<u8> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DisconnectReason {
+    DisconnectRequested,
+    TcpSubsystemError,
+    BreachOfProtocol,
+    UselessPeer,
+    TooManyPeers,
+    AlreadyConnected,
+    IncompatibleP2PVersion,
+    NullNodeIdentity,
+    ClientQuitting,
+    UnexpectedIdentity,
+    SameIdentity,
+    PingTimeout,
+    SubprotocolError,
+    Unknown(u8),
+}
+
+impl From<u8> for DisconnectReason {
+    fn from(reason: u8) -> Self {
+        match reason {
+            0x00 => Self::DisconnectRequested,
+            0x01 => Self::TcpSubsystemError,
+            0x02 => Self::BreachOfProtocol,
+            0x03 => Self::UselessPeer,
+            0x04 => Self::TooManyPeers,
+            0x05 => Self::AlreadyConnected,
+            0x06 => Self::IncompatibleP2PVersion,
+            0x07 => Self::NullNodeIdentity,
+            0x08 => Self::ClientQuitting,
+            0x09 => Self::UnexpectedIdentity,
+            0x0A => Self::SameIdentity,
+            0x0B => Self::PingTimeout,
+            0x10 => Self::SubprotocolError,
+            other => Self::Unknown(other),
+        }
+    }
+}
+
+impl std::fmt::Display for DisconnectReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        let s = match self {
+            Self::DisconnectRequested => "Disconnect requested",
+            Self::TcpSubsystemError => "TCP sub-system error",
+            Self::BreachOfProtocol => "Breach of protocol",
+            Self::UselessPeer => "Useless peer",
+            Self::TooManyPeers => "Too many peers",
+            Self::AlreadyConnected => "Already connected",
+            Self::IncompatibleP2PVersion => "Incompatible P2P protocol version",
+            Self::NullNodeIdentity => "Null node identity received",
+            Self::ClientQuitting => "Client quitting",
+            Self::UnexpectedIdentity => "Unexpected identity",
+            Self::SameIdentity => "Identity is the same as this node",
+            Self::PingTimeout => "Ping timeout",
+            Self::SubprotocolError => "Subprotocol-specific reason",
+            Self::Unknown(reason) => return write!(f, "Unknown disconnect reason ({})", reason),
+        };
+        write!(f, "{}", s)
+    }
+}
+
+pub fn parse_disconnect_message(payload: &[u8]) -> Option<DisconnectReason> {
     let mut dec = snap::raw::Decoder::new();
     let message = dec.decompress_vec(payload).ok()?;
 
@@ -13,26 +74,8 @@ pub fn parse_disconnect_message(payload: &[u8]) -> Option<u8> {
         return None;
     }
 
-    r.at(0).ok()?.as_val().ok()
-}
-
-pub fn disconnect_reason_str(reason: u8) -> &'static str {
-    match reason {
-        0x00 => "Disconnect requested",
-        0x01 => "TCP sub-system error",
-        0x02 => "Breach of protocol",
-        0x03 => "Useless peer",
-        0x04 => "Too many peers",
-        0x05 => "Already connected",
-        0x06 => "Incompatible P2P protocol version",
-        0x07 => "Null node identity received",
-        0x08 => "Client quitting",
-        0x09 => "Unexpected identity",
-        0x0A => "Identity is the same as this node",
-        0x0B => "Ping timeout",
-        0x10 => "Subprotocol-specific reason",
-        _ => "Unknown disconnect reason",
-    }
+    let reason: u8 = r.at(0).ok()?.as_val().ok()?;
+    Some(reason.into())
 }
 
 pub fn create_ping_message() -> Vec<u8> {
