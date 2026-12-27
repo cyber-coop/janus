@@ -203,30 +203,17 @@ async fn main() {
 
                 let pool = pool.clone();
                 tracker.spawn(async move {
-                    // TODO: distinguish connection-failure kinds (refused vs timed out, etc.)
-                    // and persist them to the database instead of just logging, so we can
-                    // track per-node reachability history rather than only the latest attempt.
-                    let mut stream = match tokio::time::timeout(
-                        Duration::from_secs(5),
-                        TcpStream::connect(&addr),
-                    )
-                    .await
-                    {
-                        Ok(Ok(s)) => s,
-                        Ok(Err(_)) => {
-                            trace!("Couldn't reach node");
-                            return;
+                    let node_id = entry.id.as_bytes();
+                    let result = match dial(addr).await {
+                        Ok(mut stream) => {
+                            handle_outgoing_connection(&mut stream, &pool, node_id).await
                         }
-                        Err(_) => {
-                            trace!("Connection attempt timed out");
-                            return;
-                        }
+                        Err(err) => Err(err),
                     };
-                    if let Err(err) =
-                        handle_outgoing_connection(&mut stream, &pool, entry.id.as_bytes()).await
-                    {
-                        log_connection_error(&err);
-                    };
+                    if let Err(err) = &result {
+                        log_connection_error(err);
+                    }
+                    record_attempt(&pool, Some(node_id), addr, OUTGOING, &result).await;
                 });
             }
             info!("Status task shutting down");
@@ -262,12 +249,18 @@ async fn main() {
 
                 let pool = pool.clone();
                 tracker.spawn(async move {
-                    if let Err(err) =
-                        handle_incoming_connection(&mut socket, &pool, &secret_key.secret_bytes())
-                            .await
-                    {
-                        log_connection_error(&err);
-                    };
+                    let mut node_id = None;
+                    let result = handle_incoming_connection(
+                        &mut socket,
+                        &pool,
+                        &secret_key.secret_bytes(),
+                        &mut node_id,
+                    )
+                    .await;
+                    if let Err(err) = &result {
+                        log_connection_error(err);
+                    }
+                    record_attempt(&pool, node_id.as_deref(), addr, INCOMING, &result).await;
                     info!("Connection closed ({:?})", addr);
                 });
             }
@@ -336,7 +329,8 @@ fn log_connection_error(err: &errors::Errors) {
         }
         errors::Errors::Disconnect(_)
         | errors::Errors::TimeOut
-        | errors::Errors::UnreachableNode => {
+        | errors::Errors::UnreachableNode
+        | errors::Errors::ConnectionRefused => {
             trace!("{}", err);
         }
         errors::Errors::EIP8Error
@@ -345,6 +339,66 @@ fn log_connection_error(err: &errors::Errors) {
         | errors::Errors::Other(_) => {
             warn!("{}", err);
         }
+    }
+}
+
+const INCOMING: &str = "incoming";
+const OUTGOING: &str = "outgoing";
+
+async fn dial(addr: SocketAddr) -> Result<TcpStream, errors::Errors> {
+    match tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(&addr)).await {
+        Ok(Ok(stream)) => Ok(stream),
+        Ok(Err(err)) if err.kind() == std::io::ErrorKind::ConnectionRefused => {
+            Err(errors::Errors::ConnectionRefused)
+        }
+        Ok(Err(_)) => Err(errors::Errors::UnreachableNode),
+        Err(_) => Err(errors::Errors::TimeOut),
+    }
+}
+
+// Stores one row in connection_attempts. A failure to write is only logged:
+// it must not change how the connection itself is reported.
+async fn record_attempt(
+    pool: &PgPool,
+    node_id: Option<&[u8]>,
+    addr: SocketAddr,
+    direction: &str,
+    result: &Result<(), errors::Errors>,
+) {
+    let (outcome, disconnect_reason, detail) = match result {
+        Ok(()) => ("success", None, None),
+        Err(err) => {
+            let reason = match err {
+                errors::Errors::Disconnect(reason) => Some(reason.code() as i16),
+                _ => None,
+            };
+            let detail = match err {
+                errors::Errors::Other(_) | errors::Errors::UnexpectedMessage(_) => {
+                    Some(err.to_string().chars().take(500).collect::<String>())
+                }
+                _ => None,
+            };
+            (err.kind(), reason, detail)
+        }
+    };
+    let tcp_port = (direction == OUTGOING).then_some(addr.port() as i32);
+
+    if let Err(err) = sqlx::query(
+        "INSERT INTO connection_attempts \
+            (node_id, ip, tcp_port, direction, outcome, disconnect_reason, detail) \
+         VALUES ($1,$2,$3,$4,$5,$6,$7);",
+    )
+    .bind(node_id)
+    .bind(addr.ip().to_canonical().to_string())
+    .bind(tcp_port)
+    .bind(direction)
+    .bind(outcome)
+    .bind(disconnect_reason)
+    .bind(detail)
+    .execute(pool)
+    .await
+    {
+        warn!("Couldn't record connection attempt: {}", err);
     }
 }
 
@@ -385,13 +439,16 @@ async fn read_peer_message(
 }
 
 #[tracing::instrument(
-    skip(stream, pool, private_key),
+    skip(stream, pool, private_key, node_id),
     fields(remote_id = tracing::field::Empty, ip = tracing::field::Empty, client = tracing::field::Empty, eth_version = tracing::field::Empty, network_id = tracing::field::Empty)
 )]
 async fn handle_incoming_connection(
     stream: &mut TcpStream,
     pool: &PgPool,
     private_key: &[u8],
+    // Set as soon as the peer has identified itself, so the caller can
+    // attribute the attempt even when a later step fails.
+    node_id: &mut Option<Vec<u8>>,
 ) -> Result<(), errors::Errors> {
     let peer_addr = stream.peer_addr().expect("to have a peer address");
     let peer_addr = SocketAddr::new(peer_addr.ip().to_canonical(), peer_addr.port());
@@ -411,6 +468,7 @@ async fn handle_incoming_connection(
         utils::verify_auth_eip8(&payload, &shared_mac_data, private_key, &ephemeral_privkey)
             .map_err(|_| errors::Errors::EIP8Error)?;
     span.record("remote_id", hex::encode(&remote_id[0..6]));
+    *node_id = Some(remote_id.clone());
 
     // Send Ack message
     let init_msg = utils::create_ack(&remote_id, &nonce, &ephemeral_privkey, &pad)

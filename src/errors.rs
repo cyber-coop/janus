@@ -6,6 +6,7 @@ use crate::message::DisconnectReason;
 #[derive(Debug, Clone)]
 pub enum Errors {
     UnreachableNode,
+    ConnectionRefused,
     Disconnect(DisconnectReason),
     EIP8Error,
     TimeOut,
@@ -18,6 +19,7 @@ impl fmt::Display for Errors {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
             Errors::UnreachableNode => write!(f, "Unreachable node"),
+            Errors::ConnectionRefused => write!(f, "Connection refused"),
             Errors::Disconnect(reason) => write!(f, "node disconnected: {}", reason),
             Errors::EIP8Error => write!(f, "EIP8 error"),
             Errors::TimeOut => write!(f, "Time Out error"),
@@ -33,6 +35,22 @@ impl fmt::Display for Errors {
 }
 
 impl Error for Errors {}
+
+impl Errors {
+    // Stable label stored in connection_attempts.outcome.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Errors::UnreachableNode => "unreachable",
+            Errors::ConnectionRefused => "refused",
+            Errors::Disconnect(_) => "disconnect",
+            Errors::EIP8Error => "handshake_error",
+            Errors::TimeOut => "timeout",
+            Errors::UnexpectedMessage(_) => "unexpected_message",
+            Errors::UnreadablePayload(_) => "unreadable_payload",
+            Errors::Other(_) => "other",
+        }
+    }
+}
 
 // Lets most existing `?` call sites keep working unchanged: timeouts and I/O
 // failures get bucketed automatically, while call sites that know they're

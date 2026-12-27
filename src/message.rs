@@ -54,6 +54,27 @@ impl From<u8> for DisconnectReason {
     }
 }
 
+impl DisconnectReason {
+    pub fn code(self) -> u8 {
+        match self {
+            Self::DisconnectRequested => 0x00,
+            Self::TcpSubsystemError => 0x01,
+            Self::BreachOfProtocol => 0x02,
+            Self::UselessPeer => 0x03,
+            Self::TooManyPeers => 0x04,
+            Self::AlreadyConnected => 0x05,
+            Self::IncompatibleP2PVersion => 0x06,
+            Self::NullNodeIdentity => 0x07,
+            Self::ClientQuitting => 0x08,
+            Self::UnexpectedIdentity => 0x09,
+            Self::SameIdentity => 0x0A,
+            Self::PingTimeout => 0x0B,
+            Self::SubprotocolError => 0x10,
+            Self::Unknown(code) => code,
+        }
+    }
+}
+
 impl std::fmt::Display for DisconnectReason {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         let s = match self {
@@ -324,6 +345,13 @@ mod tests {
             parse_disconnect_message(&compressed, true),
             Some(DisconnectReason::TooManyPeers)
         );
+    }
+
+    #[test]
+    fn disconnect_reason_code_round_trips() {
+        for code in 0..=u8::MAX {
+            assert_eq!(DisconnectReason::from(code).code(), code);
+        }
     }
 
     #[test]
