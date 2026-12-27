@@ -108,12 +108,14 @@ pub fn parse_disconnect_message(payload: &[u8], compressed: bool) -> Option<Disc
         payload
     };
 
+    // The spec wraps the reason in a list ([reason]), but some clients send
+    // the bare value, so accept both.
     let r = rlp::Rlp::new(message);
-    if !r.is_list() || r.is_empty() {
-        return None;
-    }
-
-    let reason: u8 = r.at(0).ok()?.as_val().ok()?;
+    let reason: u8 = if r.is_list() {
+        r.val_at(0).ok()?
+    } else {
+        r.as_val().ok()?
+    };
     Some(reason.into())
 }
 
@@ -345,6 +347,26 @@ mod tests {
             parse_disconnect_message(&compressed, true),
             Some(DisconnectReason::TooManyPeers)
         );
+    }
+
+    #[test]
+    fn parse_disconnect_bare_reason() {
+        // Seen from real peers: snappy-compressed bare byte 0x08, no list
+        assert_eq!(
+            parse_disconnect_message(&[0x01, 0x00, 0x08], true),
+            Some(DisconnectReason::ClientQuitting)
+        );
+        assert_eq!(
+            parse_disconnect_message(&[0x04], false),
+            Some(DisconnectReason::TooManyPeers)
+        );
+        // reason 0 is RLP-encoded as the empty string
+        assert_eq!(
+            parse_disconnect_message(&[0x80], false),
+            Some(DisconnectReason::DisconnectRequested)
+        );
+        // an empty list still has no reason
+        assert_eq!(parse_disconnect_message(&[0xc0], false), None);
     }
 
     #[test]
