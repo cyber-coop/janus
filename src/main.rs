@@ -268,9 +268,8 @@ async fn main() {
                     {
                         log_connection_error(&err);
                     };
+                    info!("Connection closed ({:?})", addr);
                 });
-
-                info!("Connection closed ({:?})", addr);
             }
         })
     };
@@ -369,8 +368,10 @@ async fn read_peer_message(
 
     if body[0] == 0x01 {
         let compressed = matches!(expected, PeerMessage::Status);
+        // A disconnect we can't parse is more likely a bug on our side than a
+        // real reason code, so report the raw payload instead of inventing one.
         let reason = message::parse_disconnect_message(&body[1..], compressed)
-            .unwrap_or(message::DisconnectReason::Unknown(0xFF));
+            .ok_or_else(|| errors::Errors::UnreadablePayload(body[1..].to_vec()))?;
         trace!("Disconnect: {}", reason);
         return Err(errors::Errors::Disconnect(reason));
     }
