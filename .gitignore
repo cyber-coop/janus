@@ -2,5 +2,6 @@
 /script
 Makefile.*
 config.toml
+node.key
 *.json
 /data

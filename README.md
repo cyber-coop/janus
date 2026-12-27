@@ -11,8 +11,11 @@ Collect all the node found on Ethereum DISCV4 protocol (but not all them are Eth
 ```
 $ git clone https://github.com/cyber-coop/eth-node-finder.git
 $ cp config.example.toml config.toml
+$ touch node.key
 $ docker compose up
 ```
+
+`node.key` holds the node's private key, which is its identity on the network. Janus writes a new key to it on the first start and reuses it after, so the node keeps the same ID across restarts. Create the empty file before the first `docker compose up`, or Docker will create a directory in its place. Keep it private: it's in `.gitignore`.
 
 ## Dev
 

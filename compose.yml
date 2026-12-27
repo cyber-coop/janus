@@ -12,6 +12,9 @@ services:
         condition: service_healthy
     volumes:
       - ./config.toml:/config.toml
+      # Keeps the node identity across restarts. Must exist before the first
+      # `up` (an empty file is fine): otherwise Docker creates a directory here.
+      - ./node.key:/node.key
     ports:
       - "0.0.0.0:30303:30303/tcp"
       - "0.0.0.0:30303:30303/udp"
