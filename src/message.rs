@@ -3,6 +3,17 @@ use std::error;
 const BASE_PROTOCOL_OFFSET: u8 = 16;
 pub const BASE_PROTOCOL_VERSION: u32 = 5;
 
+// devp2p caps a message at 16 MiB; the snappy header states the decompressed
+// size, so check it before letting the decoder allocate that much.
+const MAX_DECOMPRESSED_SIZE: usize = 16 * 1024 * 1024;
+
+fn decompress(payload: &[u8]) -> Result<Vec<u8>, Box<dyn error::Error>> {
+    if snap::raw::decompress_len(payload)? > MAX_DECOMPRESSED_SIZE {
+        return Err("snappy payload exceeds 16 MiB once decompressed".into());
+    }
+    Ok(snap::raw::Decoder::new().decompress_vec(payload)?)
+}
+
 // https://github.com/ethereum/devp2p/blob/master/rlpx.md#disconnect-0x01
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DisconnectReason {
@@ -70,7 +81,7 @@ impl std::fmt::Display for DisconnectReason {
 pub fn parse_disconnect_message(payload: &[u8], compressed: bool) -> Option<DisconnectReason> {
     let decompressed;
     let message = if compressed {
-        decompressed = snap::raw::Decoder::new().decompress_vec(payload).ok()?;
+        decompressed = decompress(payload).ok()?;
         &decompressed[..]
     } else {
         payload
@@ -140,27 +151,23 @@ pub fn create_status_message(status: Status) -> Vec<u8> {
 }
 
 pub fn parse_status_message(payload: &[u8]) -> Result<Status, Box<dyn error::Error>> {
-    let mut dec = snap::raw::Decoder::new();
-    let message = dec.decompress_vec(&payload).unwrap();
+    let message = decompress(payload)?;
 
     let r = rlp::Rlp::new(&message);
-    assert!(r.is_list());
-
-    if r.is_empty() {
-        return Err("empty STATUS".into());
+    if !r.is_list() || r.is_empty() {
+        return Err("empty or malformed STATUS".into());
     }
 
-    let version: u32 = r.at(0).unwrap().as_val().unwrap();
-    let network_id: u64 = r.at(1).unwrap().as_val().unwrap();
-    let td: Vec<u8> = r.at(2).unwrap().as_val().unwrap();
-    let blockhash: Vec<u8> = r.at(3).unwrap().as_val().unwrap();
-    let genesis: Vec<u8> = r.at(4).unwrap().as_val().unwrap();
+    let version: u32 = r.val_at(0)?;
+    let network_id: u64 = r.val_at(1)?;
+    let td: Vec<u8> = r.val_at(2)?;
+    let blockhash: Vec<u8> = r.val_at(3)?;
+    let genesis: Vec<u8> = r.val_at(4)?;
 
     // get forkid info
-    let forkidrlp = r.at(5).unwrap();
-    assert!(forkidrlp.is_list());
-    let fork_hash: Vec<u8> = forkidrlp.at(0).unwrap().as_val().unwrap();
-    let fork_next: u64 = forkidrlp.at(1).unwrap().as_val().unwrap();
+    let forkidrlp = r.at(5)?;
+    let fork_hash: Vec<u8> = forkidrlp.val_at(0)?;
+    let fork_next: u64 = forkidrlp.val_at(1)?;
 
     Ok(Status {
         version,
@@ -207,26 +214,22 @@ pub fn create_eth69_status_message(status: Status69) -> Vec<u8> {
 }
 
 pub fn parse_eth69_status_message(payload: &[u8]) -> Result<Status69, Box<dyn error::Error>> {
-    let mut dec = snap::raw::Decoder::new();
-    let message = dec.decompress_vec(payload).unwrap();
+    let message = decompress(payload)?;
 
     let r = rlp::Rlp::new(&message);
-    assert!(r.is_list());
-
-    if r.is_empty() {
-        return Err("empty STATUS".into());
+    if !r.is_list() || r.is_empty() {
+        return Err("empty or malformed STATUS".into());
     }
 
-    let version: u32 = r.at(0).unwrap().as_val().unwrap();
-    let network_id: u64 = r.at(1).unwrap().as_val().unwrap();
-    let genesis: Vec<u8> = r.at(2).unwrap().as_val().unwrap();
-    let forkidrlp = r.at(3).unwrap();
-    assert!(forkidrlp.is_list());
-    let fork_hash: Vec<u8> = forkidrlp.at(0).unwrap().as_val().unwrap();
-    let fork_next: u64 = forkidrlp.at(1).unwrap().as_val().unwrap();
-    let earliest: u32 = r.at(4).unwrap().as_val().unwrap();
-    let latest: u32 = r.at(5).unwrap().as_val().unwrap();
-    let latest_hash: Vec<u8> = r.at(6).unwrap().as_val().unwrap();
+    let version: u32 = r.val_at(0)?;
+    let network_id: u64 = r.val_at(1)?;
+    let genesis: Vec<u8> = r.val_at(2)?;
+    let forkidrlp = r.at(3)?;
+    let fork_hash: Vec<u8> = forkidrlp.val_at(0)?;
+    let fork_next: u64 = forkidrlp.val_at(1)?;
+    let earliest: u32 = r.val_at(4)?;
+    let latest: u32 = r.val_at(5)?;
+    let latest_hash: Vec<u8> = r.val_at(6)?;
 
     Ok(Status69 {
         version,
@@ -273,35 +276,34 @@ pub fn create_hello_message(hello: HelloMessage) -> Vec<u8> {
     return message;
 }
 
-pub fn parse_hello_message(payload: &[u8]) -> HelloMessage {
+pub fn parse_hello_message(payload: &[u8]) -> Result<HelloMessage, Box<dyn error::Error>> {
     let r = rlp::Rlp::new(payload);
-    assert!(r.is_list());
 
-    let protocol_version: u32 = r.at(0).unwrap().as_val().unwrap();
-    let client: String = r.at(1).unwrap().as_val().unwrap();
-    let capabilities_list = r.at(2).unwrap();
+    let protocol_version: u32 = r.val_at(0)?;
+    let client: String = r.val_at(1)?;
+    let capabilities_list = r.at(2)?;
+    if !capabilities_list.is_list() {
+        return Err("HELLO capabilities must be a list".into());
+    }
 
     let mut capabilities: Vec<(String, u32)> = vec![];
-    for i in 0..capabilities_list.item_count().unwrap() {
-        let capability = capabilities_list.at(i).unwrap();
-        assert!(capability.is_list());
-
-        let name: String = capability.at(0).unwrap().as_val().unwrap();
-        let version: u32 = capability.at(1).unwrap().as_val().unwrap();
+    for capability in capabilities_list.iter() {
+        let name: String = capability.val_at(0)?;
+        let version: u32 = capability.val_at(1)?;
 
         capabilities.push((name, version));
     }
 
-    let port = r.at(3).unwrap().as_val().unwrap();
-    let id = r.at(4).unwrap().as_val().unwrap();
+    let port = r.val_at(3)?;
+    let id = r.val_at(4)?;
 
-    HelloMessage {
+    Ok(HelloMessage {
         protocol_version,
         client,
         capabilities,
         port,
         id,
-    }
+    })
 }
 
 #[cfg(test)]
@@ -322,5 +324,35 @@ mod tests {
             parse_disconnect_message(&compressed, true),
             Some(DisconnectReason::TooManyPeers)
         );
+    }
+
+    #[test]
+    fn malformed_peer_messages_are_errors() {
+        let compressed = |b: &[u8]| snap::raw::Encoder::new().compress_vec(b).unwrap();
+        let not_a_list = rlp::encode(&42_u32).to_vec();
+        let short_list = rlp::encode_list(&[1_u32, 2]).to_vec();
+
+        for bad in [&[][..], &[0xff; 8][..], &not_a_list[..], &short_list[..]] {
+            assert!(parse_hello_message(bad).is_err());
+            assert!(parse_status_message(&compressed(bad)).is_err());
+            assert!(parse_eth69_status_message(&compressed(bad)).is_err());
+        }
+        // not valid snappy at all
+        assert!(parse_status_message(&[0xff; 8]).is_err());
+        assert!(parse_eth69_status_message(&[0xff; 8]).is_err());
+    }
+
+    #[test]
+    fn oversized_snappy_payload_is_rejected() {
+        // varint header claiming 1 GiB of decompressed data
+        let mut header = vec![];
+        let mut n: u64 = 1 << 30;
+        while n >= 0x80 {
+            header.push((n as u8) | 0x80);
+            n >>= 7;
+        }
+        header.push(n as u8);
+        assert!(parse_status_message(&header).is_err());
+        assert_eq!(parse_disconnect_message(&header, true), None);
     }
 }

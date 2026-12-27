@@ -17,13 +17,13 @@ pub type Aes128Ctr64BE = ctr::Ctr64BE<aes::Aes128>;
 pub type Aes256Ctr64BE = ctr::Ctr64BE<aes::Aes256>;
 const TIMEOUT_ATTEMPRS: usize = 40;
 
-pub fn ecdh_x(pubkey: &[u8], privkey: &[u8]) -> Vec<u8> {
-    let sk = k256::ecdsa::SigningKey::from_slice(privkey).unwrap();
-    let pk = k256::PublicKey::from_sec1_bytes(pubkey).unwrap();
+pub fn ecdh_x(pubkey: &[u8], privkey: &[u8]) -> Result<Vec<u8>, Box<dyn error::Error>> {
+    let sk = k256::ecdsa::SigningKey::from_slice(privkey).map_err(|_| "invalid private key")?;
+    let pk = k256::PublicKey::from_sec1_bytes(pubkey).map_err(|_| "invalid public key")?;
     let shared_secret =
         k256::elliptic_curve::ecdh::diffie_hellman(sk.as_nonzero_scalar(), pk.as_affine());
 
-    shared_secret.raw_secret_bytes().to_vec()
+    Ok(shared_secret.raw_secret_bytes().to_vec())
 }
 
 pub fn concat_kdf(key_material: Vec<u8>, key_length: usize) -> Vec<u8> {
@@ -49,10 +49,14 @@ pub fn concat_kdf(key_material: Vec<u8>, key_length: usize) -> Vec<u8> {
     return result[0..key_length].to_vec();
 }
 
-pub fn encrypt_message(remote_public: &[u8], mut data: Vec<u8>, shared_mac_data: &[u8]) -> Vec<u8> {
+pub fn encrypt_message(
+    remote_public: &[u8],
+    mut data: Vec<u8>,
+    shared_mac_data: &[u8],
+) -> Result<Vec<u8>, Box<dyn error::Error>> {
     // let privkey = k256::SecretKey::random(&mut OsRng);
     let privkey = k256::SecretKey::from_slice(&[1_u8; 32]).unwrap();
-    let x = ecdh_x(remote_public, &privkey.to_bytes().to_vec());
+    let x = ecdh_x(remote_public, &privkey.to_bytes().to_vec())?;
     let key = concat_kdf(x, 32);
     let e_key = &key[0..16]; // encryption key
     let m_key = Hash::hash(&key[16..32]); // mac key
@@ -84,7 +88,7 @@ pub fn encrypt_message(remote_public: &[u8], mut data: Vec<u8>, shared_mac_data:
     result.extend(data_iv);
     result.extend(tag);
 
-    return result;
+    Ok(result)
 }
 
 pub fn decrypt_message(
@@ -92,6 +96,10 @@ pub fn decrypt_message(
     shared_mac_data: &[u8],
     private_key: &[u8],
 ) -> Result<Vec<u8>, Box<dyn error::Error>> {
+    // 65-byte public key + 16-byte IV + 32-byte tag
+    if payload.len() < 65 + 16 + 32 {
+        return Err("ECIES payload too short".into());
+    }
     if payload[0] != 0x04 {
         return Err("Invalid ECIES payload: expected 0x04 prefix".into());
     }
@@ -101,7 +109,7 @@ pub fn decrypt_message(
     let tag = payload[(payload.len() - 32)..].to_vec();
 
     // derive keys
-    let x = ecdh_x(&public_key, private_key);
+    let x = ecdh_x(&public_key, private_key)?;
     let key = concat_kdf(x, 32);
     let e_key = &key[0..16]; // encryption key
     let m_key = Hash::hash(&key[16..32]); // mac key
@@ -133,13 +141,13 @@ pub fn create_auth_eip8(
     nonce: &[u8],
     ephemeral_privkey: &[u8],
     pad: &[u8],
-) -> Vec<u8> {
+) -> Result<Vec<u8>, Box<dyn error::Error>> {
     let mut auth_message: Vec<u8> = vec![];
     // Add 04 to the remote ID to get the remote public key
     let remote_public_key: Vec<u8> = [vec![4], remote_id.to_vec()].concat();
 
     // ECDH stuff
-    let shared_secret = ecdh_x(&remote_public_key, &private_key);
+    let shared_secret = ecdh_x(&remote_public_key, &private_key)?;
 
     // XOR pubkey and nonce
     let msg_hash: Vec<u8> = shared_secret
@@ -186,11 +194,10 @@ pub fn create_auth_eip8(
     let shared_mac_data = ((auth_message.len() + overhead_length) as u16).to_be_bytes();
 
     // Encrypt message
-    let enrcyped_auth_message = encrypt_message(&remote_public_key, auth_message, &shared_mac_data);
+    let enrcyped_auth_message =
+        encrypt_message(&remote_public_key, auth_message, &shared_mac_data)?;
 
-    let init_msg = [shared_mac_data.to_vec(), enrcyped_auth_message].concat();
-
-    return init_msg;
+    Ok([shared_mac_data.to_vec(), enrcyped_auth_message].concat())
 }
 
 pub async fn read_auth_eip8(
@@ -220,19 +227,21 @@ pub fn verify_auth_eip8(
 
     // decode RPL data
     let rlp = rlp::Rlp::new(&decrypted);
-    let mut rlp = rlp.into_iter();
 
-    let sig: Vec<u8> = rlp.next().unwrap().as_val().unwrap();
-    let remote_id: Vec<u8> = rlp.next().unwrap().as_val().unwrap();
-    let remote_nonce: Vec<u8> = rlp.next().unwrap().as_val().unwrap();
+    let sig: Vec<u8> = rlp.val_at(0)?;
+    let remote_id: Vec<u8> = rlp.val_at(1)?;
+    let remote_nonce: Vec<u8> = rlp.val_at(2)?;
 
-    let recid = RecoveryId::from_i32(sig[64] as i32).unwrap();
-    let sig = RecoverableSignature::from_compact(&sig[..64], recid).unwrap();
+    if sig.len() != 65 {
+        return Err("auth signature must be 65 bytes".into());
+    }
+    let recid = RecoveryId::from_i32(sig[64] as i32)?;
+    let sig = RecoverableSignature::from_compact(&sig[..64], recid)?;
 
     // Public key is is the id with 04 (uncompressed key) byte in front
     let remote_public_key: Vec<u8> = [vec![4], remote_id.to_vec()].concat();
 
-    let shared_secret = ecdh_x(&remote_public_key, &private_key);
+    let shared_secret = ecdh_x(&remote_public_key, &private_key)?;
 
     // XOR remote_public_key and nonce
     let msg_hash: Vec<u8> = shared_secret
@@ -241,10 +250,10 @@ pub fn verify_auth_eip8(
         .map(|(&x1, &x2)| x1 ^ x2)
         .collect();
 
-    let msg = Message::from_digest_slice(&msg_hash).unwrap();
-    let remote_ephemeral_public_key = sig.recover(&msg).unwrap().serialize_uncompressed().to_vec();
+    let msg = Message::from_digest_slice(&msg_hash)?;
+    let remote_ephemeral_public_key = sig.recover(&msg)?.serialize_uncompressed().to_vec();
 
-    let ephemeral_shared_secret = ecdh_x(&remote_ephemeral_public_key, ephemeral_privkey);
+    let ephemeral_shared_secret = ecdh_x(&remote_ephemeral_public_key, ephemeral_privkey)?;
 
     Ok((remote_id, remote_nonce, ephemeral_shared_secret))
 }
@@ -255,12 +264,12 @@ pub fn create_auth_non_eip8(
     nonce: &[u8],
     ephemeral_privkey: &[u8],
     ephemeral_pubkey: &[u8],
-) -> Vec<u8> {
+) -> Result<Vec<u8>, Box<dyn error::Error>> {
     // Add 04 to the remote ID to get the remote public key
     let remote_public_key: Vec<u8> = [vec![4], remote_id.to_vec()].concat();
 
     // ECDH stuff
-    let shared_secret = ecdh_x(&remote_public_key, &private_key);
+    let shared_secret = ecdh_x(&remote_public_key, &private_key)?;
 
     // XOR pubkey and nonce
     let msg_hash: Vec<u8> = shared_secret
@@ -355,17 +364,18 @@ pub fn parse_header(
     data: &[u8],
     ingress_mac: &mut mac::MAC,
     ingress_aes: &mut Aes256Ctr64BE,
-) -> usize {
+) -> Result<usize, Box<dyn error::Error>> {
     let mut header = data[0..16].to_vec();
     let mac = &data[16..32];
 
     ingress_mac.update_header(&mut header);
-    let _mac = ingress_mac.digest();
-    assert_eq!(_mac, mac);
+    if ingress_mac.digest() != mac {
+        return Err("frame header MAC mismatch".into());
+    }
 
     ingress_aes.apply_keystream(&mut header);
-    let body_size = usize::try_from(header.as_slice().read_uint::<BigEndian>(3).unwrap()).unwrap();
-    return body_size;
+    let body_size = usize::try_from(header.as_slice().read_uint::<BigEndian>(3)?)?;
+    Ok(body_size)
 }
 
 pub fn parse_body(
@@ -373,18 +383,18 @@ pub fn parse_body(
     ingress_mac: &mut mac::MAC,
     ingress_aes: &mut Aes256Ctr64BE,
     body_size: usize,
-) -> Vec<u8> {
+) -> Result<Vec<u8>, Box<dyn error::Error>> {
     let mut body = data[0..data.len() - 16].to_vec();
     let mac = &data[data.len() - 16..];
 
-    /* Something about mac that we are missing */
     ingress_mac.update_body(&mut body);
-    let _mac = ingress_mac.digest();
-    assert_eq!(_mac, mac);
+    if ingress_mac.digest() != mac {
+        return Err("frame body MAC mismatch".into());
+    }
 
     ingress_aes.apply_keystream(&mut body);
 
-    return body[0..body_size].to_vec();
+    Ok(body[0..body_size].to_vec())
 }
 
 pub fn get_body_len(size: usize) -> usize {
@@ -457,9 +467,10 @@ pub async fn read_message(
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "read header timeout"))??;
 
-    assert_eq!(buf.len(), 32);
-
-    let next_size = parse_header(buf.as_ref(), ingress_mac, ingress_aes);
+    let next_size = parse_header(buf.as_ref(), ingress_mac, ingress_aes)?;
+    if next_size == 0 {
+        return Err("empty frame".into());
+    }
     let body_size = get_body_len(next_size);
 
     let mut body = vec![0u8; body_size];
@@ -467,9 +478,7 @@ pub async fn read_message(
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "read body timeout"))??;
 
-    assert_eq!(body.len(), body_size);
-
-    Ok(parse_body(&body, ingress_mac, ingress_aes, next_size))
+    parse_body(&body, ingress_mac, ingress_aes, next_size)
 }
 
 pub async fn read_ack_message(
@@ -486,8 +495,6 @@ pub async fn read_ack_message(
     let mut payload = vec![0u8; size_expected];
     tokio::time::timeout(timeout, stream.read_exact(&mut payload)).await??;
 
-    assert_eq!(payload.len(), size_expected);
-
     Ok((payload, shared_mac_data))
 }
 
@@ -496,7 +503,7 @@ pub fn create_ack(
     nonce: &[u8],
     ephemeral_privkey: &[u8],
     _pad: &[u8],
-) -> Vec<u8> {
+) -> Result<Vec<u8>, Box<dyn error::Error>> {
     let mut ack_message: Vec<u8> = vec![];
     // Add 04 to the remote ID to get the remote public key
     let remote_public_key: Vec<u8> = [vec![4], remote_id.to_vec()].concat();
@@ -523,11 +530,9 @@ pub fn create_ack(
     let shared_mac_data = ((ack_message.len() + overhead_length) as u16).to_be_bytes();
 
     // Encrypt message
-    let enrcyped_ack_message = encrypt_message(&remote_public_key, ack_message, &shared_mac_data);
+    let enrcyped_ack_message = encrypt_message(&remote_public_key, ack_message, &shared_mac_data)?;
 
-    let init_msg = [shared_mac_data.to_vec(), enrcyped_ack_message].concat();
-
-    return init_msg;
+    Ok([shared_mac_data.to_vec(), enrcyped_ack_message].concat())
 }
 
 pub fn handle_ack_message(
@@ -540,13 +545,61 @@ pub fn handle_ack_message(
 
     // decode RPL data
     let rlp = rlp::Rlp::new(&decrypted);
-    let mut rlp = rlp.into_iter();
 
     // id to pubkey
-    let remote_public_key: Vec<u8> = [vec![0x04], rlp.next().unwrap().as_val().unwrap()].concat();
-    let remote_nonce: Vec<u8> = rlp.next().unwrap().as_val().unwrap();
+    let remote_id: Vec<u8> = rlp.val_at(0)?;
+    let remote_public_key: Vec<u8> = [vec![0x04], remote_id].concat();
+    let remote_nonce: Vec<u8> = rlp.val_at(1)?;
 
-    let ephemeral_shared_secret = ecdh_x(&remote_public_key, ephemeral_privkey);
+    let ephemeral_shared_secret = ecdh_x(&remote_public_key, ephemeral_privkey)?;
 
     Ok((remote_public_key, remote_nonce, ephemeral_shared_secret))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const KEY: [u8; 32] = [1_u8; 32];
+
+    #[test]
+    fn short_or_garbage_ecies_payload_is_an_error() {
+        for len in [0, 1, 64, 65, 112] {
+            let mut payload = vec![0xab; len];
+            if len > 0 {
+                payload[0] = 0x04;
+            }
+            assert!(decrypt_message(&payload, &[0, 0], &KEY).is_err());
+            assert!(verify_auth_eip8(&payload, &[0, 0], &KEY, &KEY).is_err());
+            assert!(handle_ack_message(&payload, &[0, 0], &KEY, &KEY).is_err());
+        }
+        // long enough, but the "public key" is not a point on the curve
+        let mut payload = vec![0xab; 200];
+        payload[0] = 0x04;
+        assert!(decrypt_message(&payload, &[0, 0], &KEY).is_err());
+    }
+
+    #[test]
+    fn well_encrypted_but_malformed_auth_is_an_error() {
+        let our_public = k256::ecdsa::SigningKey::from_slice(&KEY)
+            .unwrap()
+            .verifying_key()
+            .to_sec1_point(false)
+            .to_bytes()
+            .to_vec();
+        let mac_data = [0, 0];
+        let bodies = [
+            vec![],
+            rlp::encode(&42_u32).to_vec(),
+            // signature too short
+            rlp::encode_list::<Vec<u8>, _>(&[vec![1; 10], vec![2; 64], vec![3; 32]]).to_vec(),
+            // remote id is not a valid public key
+            rlp::encode_list::<Vec<u8>, _>(&[vec![1; 65], vec![2; 64], vec![3; 32]]).to_vec(),
+        ];
+        for body in bodies {
+            let payload = encrypt_message(&our_public, body, &mac_data).unwrap();
+            assert!(verify_auth_eip8(&payload, &mac_data, &KEY, &KEY).is_err());
+            assert!(handle_ack_message(&payload, &mac_data, &KEY, &KEY).is_err());
+        }
+    }
 }

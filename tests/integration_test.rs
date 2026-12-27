@@ -39,13 +39,14 @@ fn communicate() {
     .unwrap();
 
     let mut init_msg =
-        utils::create_auth_eip8(&server_id, &private_key, &nonce, &ephemeral_privkey, &pad);
+        utils::create_auth_eip8(&server_id, &private_key, &nonce, &ephemeral_privkey, &pad)
+            .unwrap();
 
     // Handshake
     // server_ecies.read_auth(&mut init_msg).unwrap();
     // let expected_ack = server_ecies.create_ack();
 
-    let ack = utils::create_ack(&client_id, &nonce, &[2_u8; 32].to_vec(), &pad);
+    let ack = utils::create_ack(&client_id, &nonce, &[2_u8; 32].to_vec(), &pad).unwrap();
 
     // assert_eq!(hex::encode(&expected_ack), hex::encode(&ack));
 

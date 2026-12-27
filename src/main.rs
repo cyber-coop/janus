@@ -377,7 +377,8 @@ async fn handle_incoming_connection(
     span.record("remote_id", hex::encode(&remote_id[0..6]));
 
     // Send Ack message
-    let init_msg = utils::create_ack(&remote_id, &nonce, &ephemeral_privkey, &pad);
+    let init_msg = utils::create_ack(&remote_id, &nonce, &ephemeral_privkey, &pad)
+        .map_err(|_| errors::Errors::EIP8Error)?;
     stream.write_all(&init_msg).await?;
 
     // Setup Frame
@@ -437,7 +438,8 @@ async fn handle_incoming_connection(
         return Err(errors::Errors::UnexpectedMessage(uncrypted_body[0]));
     }
 
-    let hello = message::parse_hello_message(&uncrypted_body[1..]);
+    let hello = message::parse_hello_message(&uncrypted_body[1..])
+        .map_err(|_| errors::Errors::UnreadablePayload(uncrypted_body[1..].to_vec()))?;
     span.record("client", &hello.client);
 
     let capabilities = serde_json::to_string(&hello.capabilities).unwrap();
@@ -564,7 +566,8 @@ async fn handle_outgoing_connection(
      ******************/
     info!("Creating EIP8 Auth message");
     let init_msg =
-        utils::create_auth_eip8(remote_id, &private_key, &nonce, &ephemeral_privkey, &pad);
+        utils::create_auth_eip8(remote_id, &private_key, &nonce, &ephemeral_privkey, &pad)
+            .map_err(|_| errors::Errors::EIP8Error)?;
 
     // send the message
     info!("Sending EIP8 Auth message");
@@ -578,17 +581,9 @@ async fn handle_outgoing_connection(
 
     // Handle Ack
     info!("ACK message received");
-    let decrypted = utils::decrypt_message(&payload, &shared_mac_data, &private_key)
-        .map_err(|_| errors::Errors::EIP8Error)?;
-
-    // decode RPL data
-    let rlp = rlp::Rlp::new(&decrypted);
-
-    // id to pubkey
-    let remote_public_key: Vec<u8> = [vec![0x04], rlp.at(0).unwrap().as_val().unwrap()].concat();
-    let remote_nonce: Vec<u8> = rlp.at(1).unwrap().as_val().unwrap();
-
-    let ephemeral_shared_secret = utils::ecdh_x(&remote_public_key, &ephemeral_privkey);
+    let (_, remote_nonce, ephemeral_shared_secret) =
+        utils::handle_ack_message(&payload, &shared_mac_data, &private_key, &ephemeral_privkey)
+            .map_err(|_| errors::Errors::EIP8Error)?;
 
     /******************
      *
@@ -635,7 +630,8 @@ async fn handle_outgoing_connection(
         trace!("message received is not HELLO");
         return Err(errors::Errors::UnexpectedMessage(uncrypted_body[0]));
     }
-    let hello_message = message::parse_hello_message(&uncrypted_body[1..]);
+    let hello_message = message::parse_hello_message(&uncrypted_body[1..])
+        .map_err(|_| errors::Errors::UnreadablePayload(uncrypted_body[1..].to_vec()))?;
     span.record("client", &hello_message.client);
 
     let capabilities = serde_json::to_string(&hello_message.capabilities).unwrap();
