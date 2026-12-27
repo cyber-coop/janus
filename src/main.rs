@@ -24,6 +24,9 @@ use janus::message;
 use janus::utils;
 
 static SERVER_PORT: u16 = 30303;
+// Kept below Docker's default 10s stop timeout so the drain finishes (or gives
+// up) on its own instead of being cut short by SIGKILL.
+const SHUTDOWN_GRACE_PERIOD: Duration = Duration::from_secs(8);
 const BOOTSTRAP_NODES: &[&str] = &[
     "enode://d860a01f9722d78051619d1e2351aba3f43f943f6f00718d1b9baa4101932a1f5011f16bb2b1bb35db20d6fe28fa0bf09636d26a87d31de9ec6203eeedb1f666@18.138.108.67:30303", // bootnode-aws-ap-southeast-1-001
     "enode://22a8232c3abc76a16ae9d6c3b164f98775fe226f0917b0ca871128a74a8e9630b458460865bab457221f1d448dd9791d24c4e5d88786180ac185df813a68d4de@3.209.45.79:30303", // bootnode-aws-us-east-1-001
@@ -179,14 +182,22 @@ async fn main() {
         })
     };
 
-    // No explicit cancellation check needed here: once discovery_task stops,
-    // its captured `tx` is dropped, the channel closes, and `rx.recv()` below
-    // returns `None`, ending this loop naturally.
+    // The channel is unbounded, so it can still hold many queued nodes when
+    // shutdown starts: check the token first so we don't dial all of them.
     let mut status_task = {
         let pool = pool.clone();
         let tracker = tracker.clone();
+        let cancel_token = cancel_token.clone();
         tokio::spawn(async move {
-            while let Some(entry) = rx.recv().await {
+            loop {
+                let entry = tokio::select! {
+                    biased;
+                    _ = cancel_token.cancelled() => break,
+                    entry = rx.recv() => match entry {
+                        Some(entry) => entry,
+                        None => break,
+                    },
+                };
                 let addr = SocketAddr::from((entry.address, entry.tcp_port));
 
                 let pool = pool.clone();
@@ -294,10 +305,25 @@ async fn main() {
 
     // Now drain: let every already-spawned connection handler run to completion
     // instead of being dropped when the process exits.
+    // Bounded by SHUTDOWN_GRACE_PERIOD so we exit on our own before Docker's
+    // SIGKILL; a second signal skips the wait.
     tracker.close();
-    info!("Waiting for in-flight connections to finish...");
-    tracker.wait().await;
-    info!("Shutdown complete");
+    info!(
+        "Waiting up to {:?} for {} in-flight connection(s) to finish...",
+        SHUTDOWN_GRACE_PERIOD,
+        tracker.len()
+    );
+    tokio::select! {
+        _ = tracker.wait() => info!("Shutdown complete"),
+        _ = tokio::time::sleep(SHUTDOWN_GRACE_PERIOD) => {
+            warn!(
+                "Grace period elapsed, dropping {} in-flight connection(s)",
+                tracker.len()
+            );
+        }
+        _ = tokio::signal::ctrl_c() => warn!("Received second Ctrl+C, forcing shutdown"),
+        _ = sigterm.recv() => warn!("Received second SIGTERM, forcing shutdown"),
+    }
 }
 
 // Subprotocol-specific disconnects (0x10) are the one case that most likely
