@@ -206,7 +206,7 @@ async fn main() {
                     let node_id = entry.id.as_bytes();
                     let result = match dial(addr).await {
                         Ok(mut stream) => {
-                            handle_outgoing_connection(&mut stream, &pool, node_id).await
+                            handle_outgoing_connection(&mut stream, &pool, node_id, addr).await
                         }
                         Err(err) => Err(err),
                     };
@@ -255,6 +255,7 @@ async fn main() {
                         &pool,
                         &secret_key.secret_bytes(),
                         &mut node_id,
+                        addr,
                     )
                     .await;
                     if let Err(err) = &result {
@@ -402,6 +403,41 @@ async fn record_attempt(
     }
 }
 
+// How long the outgoing handler waits for the peer's STATUS before sending
+// ours anyway (see handle_outgoing_connection). Well under the 5s handshake
+// timeout clients like Geth and Bor use.
+const STATUS_WAIT: Duration = Duration::from_secs(2);
+
+// Sends our (mainnet) STATUS for the negotiated eth version.
+async fn send_status(
+    version: u32,
+    stream: &mut TcpStream,
+    egress_mac: &mut mac::MAC,
+    egress_aes: &mut utils::Aes256Ctr64BE,
+) {
+    let payload = if version >= 69 {
+        message::create_eth69_status_message(message::Status69 {
+            version,
+            network_id: NETWORK_ID,
+            genesis: GENESIS_HASH.to_vec(),
+            fork_id: (FORK_HASH.to_vec(), FORK_NEXT),
+            earliest: 0,
+            latest: 0,
+            latest_hash: GENESIS_HASH.to_vec(),
+        })
+    } else {
+        message::create_status_message(message::Status {
+            version,
+            network_id: NETWORK_ID,
+            td: vec![0],
+            blockhash: GENESIS_HASH.to_vec(),
+            genesis: GENESIS_HASH.to_vec(),
+            fork_id: (FORK_HASH.to_vec(), FORK_NEXT),
+        })
+    };
+    let _ = utils::send_message(payload, stream, egress_mac, egress_aes).await;
+}
+
 // Which message we expect next during the handshake.
 #[derive(Clone, Copy)]
 enum PeerMessage {
@@ -449,8 +485,10 @@ async fn handle_incoming_connection(
     // Set as soon as the peer has identified itself, so the caller can
     // attribute the attempt even when a later step fails.
     node_id: &mut Option<Vec<u8>>,
+    // Taken from accept(): asking the socket again panics if the peer
+    // already hung up.
+    peer_addr: SocketAddr,
 ) -> Result<(), errors::Errors> {
-    let peer_addr = stream.peer_addr().expect("to have a peer address");
     let peer_addr = SocketAddr::new(peer_addr.ip().to_canonical(), peer_addr.port());
     let span = tracing::Span::current();
     span.record("ip", peer_addr.ip().to_string());
@@ -562,19 +600,6 @@ async fn handle_incoming_connection(
         };
 
         info!("Found eth69 status {:?}", &status);
-
-        let reply = message::Status69 {
-            version,
-            network_id: NETWORK_ID,
-            genesis: GENESIS_HASH.to_vec(),
-            fork_id: (FORK_HASH.to_vec(), FORK_NEXT),
-            earliest: 0,
-            latest: 0,
-            latest_hash: GENESIS_HASH.to_vec(),
-        };
-        let payload = message::create_eth69_status_message(reply);
-        let _ = utils::send_message(payload, stream, &mut egress_mac, &mut egress_aes).await;
-
         (status.network_id, status.fork_id.0, status.genesis)
     } else {
         let status = match message::parse_status_message(&uncrypted_body[1..]) {
@@ -587,21 +612,10 @@ async fn handle_incoming_connection(
             }
         };
         info!("Found status {:?}", &status);
-
-        let reply = message::Status {
-            version,
-            network_id: NETWORK_ID,
-            td: vec![0],
-            blockhash: GENESIS_HASH.to_vec(),
-            genesis: GENESIS_HASH.to_vec(),
-            fork_id: (FORK_HASH.to_vec(), FORK_NEXT),
-        };
-        let payload = message::create_status_message(reply);
-        let _ = utils::send_message(payload, stream, &mut egress_mac, &mut egress_aes).await;
-
         (status.network_id, status.fork_id.0, status.genesis)
     };
     span.record("network_id", network_id);
+    send_status(version, stream, &mut egress_mac, &mut egress_aes).await;
 
     info!("Sending STATUS message done");
 
@@ -629,9 +643,9 @@ async fn handle_outgoing_connection(
     stream: &mut TcpStream,
     pool: &PgPool,
     remote_id: &[u8],
+    peer_addr: SocketAddr,
 ) -> Result<(), errors::Errors> {
     let span = tracing::Span::current();
-    let peer_addr = stream.peer_addr().expect("to have a peer address");
     let peer_addr = SocketAddr::new(peer_addr.ip().to_canonical(), peer_addr.port());
     span.record("ip", peer_addr.ip().to_string());
     let private_key = SecretKey::new(&mut secp256k1::rand::thread_rng())
@@ -759,47 +773,24 @@ async fn handle_outgoing_connection(
      *
      *  Send STATUS message
      *
-     *  We send ours right away instead of waiting to receive
-     *  theirs first: some implementations wait for our STATUS
-     *  before sending their own, and will disconnect with a
-     *  timeout error if we wait too.
+     *  Our STATUS is mainnet's, so a peer on another network
+     *  disconnects as soon as it sees it, before we learn which
+     *  network it's on. Most clients send their STATUS right
+     *  after HELLO, so we wait briefly for it first. Some (Bor)
+     *  wait for ours and time out otherwise, so after
+     *  STATUS_WAIT we send ours anyway (issue #16).
+     *
+     *  `readable()` consumes nothing: timing out here can't
+     *  leave half a frame read and break the MAC/AES state.
      *
      ******************/
 
-    info!("Sending STATUS message");
-    if version >= 69 {
-        let reply = message::Status69 {
-            version,
-            network_id: NETWORK_ID,
-            genesis: GENESIS_HASH.to_vec(),
-            fork_id: (FORK_HASH.to_vec(), FORK_NEXT),
-            earliest: 0,
-            latest: 0,
-            latest_hash: GENESIS_HASH.to_vec(),
-        };
-        let _ = utils::send_message(
-            message::create_eth69_status_message(reply),
-            stream,
-            &mut egress_mac,
-            &mut egress_aes,
-        )
-        .await;
-    } else {
-        let reply = message::Status {
-            version,
-            network_id: NETWORK_ID,
-            td: vec![0],
-            blockhash: GENESIS_HASH.to_vec(),
-            genesis: GENESIS_HASH.to_vec(),
-            fork_id: (FORK_HASH.to_vec(), FORK_NEXT),
-        };
-        let _ = utils::send_message(
-            message::create_status_message(reply),
-            stream,
-            &mut egress_mac,
-            &mut egress_aes,
-        )
-        .await;
+    let theirs_first = tokio::time::timeout(STATUS_WAIT, stream.readable())
+        .await
+        .is_ok();
+    if !theirs_first {
+        info!("No STATUS yet, sending ours first");
+        send_status(version, stream, &mut egress_mac, &mut egress_aes).await;
     }
 
     /******************
@@ -839,6 +830,9 @@ async fn handle_outgoing_connection(
         )
     };
     span.record("network_id", their_network_id);
+    if theirs_first {
+        send_status(version, stream, &mut egress_mac, &mut egress_aes).await;
+    }
 
     let cap: Vec<(String, u32)> = serde_json::from_str(&capabilities).unwrap();
     sqlx::query("UPDATE nodes SET network_id = $1, fork_id = $2, genesis = $3, capabilities = $4, client = $5, last_ping_timestamp = NOW() WHERE id = $6;")
