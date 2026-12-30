@@ -44,6 +44,8 @@ const FORK_HASH: [u8; 4] = [252, 100, 236, 4]; // 0xfc64ec04
 const FORK_NEXT: u64 = 1150000;
 const NETWORK_ID: u64 = 1;
 const NODE_KEY_PATH: &str = "node.key";
+// How often to check for finished days missing from daily_stats.
+const DAILY_STATS_INTERVAL: Duration = Duration::from_secs(60 * 60);
 
 // Loads the node's persistent discovery identity from `path`, generating and
 // saving a new one on first run. This is a separate, auto-managed file (not
@@ -268,6 +270,28 @@ async fn main() {
         })
     };
 
+    let mut stats_task = {
+        let pool = pool.clone();
+        let cancel_token = cancel_token.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(DAILY_STATS_INTERVAL);
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = cancel_token.cancelled() => break,
+                    _ = interval.tick() => {}
+                }
+                match snapshot_daily_stats(&pool).await {
+                    Ok(days) if !days.is_empty() => {
+                        info!("Computed daily stats for {}", days.join(", "))
+                    }
+                    Ok(_) => {}
+                    Err(err) => warn!("Failed to compute daily stats: {}", err),
+                }
+            }
+        })
+    };
+
     // docker stop / compose down send SIGTERM, not SIGINT, so both need to be
     // handled for graceful shutdown to actually trigger under real deployment.
     let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
@@ -289,13 +313,16 @@ async fn main() {
         _ = &mut status_task => {
             warn!("Status task exited unexpectedly");
         }
+        _ = &mut stats_task => {
+            warn!("Daily stats task exited unexpectedly");
+        }
     }
 
-    // Signal all three main loops to stop starting new work, and wait for them
-    // to actually finish (they may be mid-lookup/mid-accept).
+    // Signal the main loops to stop starting new work, and wait for them to
+    // actually finish (they may be mid-lookup/mid-accept).
     cancel_token.cancel();
     info!("Waiting for the main loops to stop...");
-    let _ = tokio::join!(discovery_task, server_task, status_task);
+    let _ = tokio::join!(discovery_task, server_task, status_task, stats_task);
 
     // Now drain: let every already-spawned connection handler run to completion
     // instead of being dropped when the process exits.
@@ -318,6 +345,43 @@ async fn main() {
         _ = tokio::signal::ctrl_c() => warn!("Received second Ctrl+C, forcing shutdown"),
         _ = sigterm.recv() => warn!("Received second SIGTERM, forcing shutdown"),
     }
+}
+
+/// Fills daily_stats for every finished day that isn't in daily_stats_runs
+/// yet, from the first day with a successful handshake. A node counts on a
+/// day when it completed a handshake with us that day, in either direction.
+/// It all runs as one statement, so a day is either fully computed or not at
+/// all, and running it again only picks up the days still missing.
+/// Returns the days computed.
+async fn snapshot_daily_stats(pool: &PgPool) -> Result<Vec<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "WITH missing AS ( \
+            SELECT d::date AS day \
+            FROM generate_series( \
+                (SELECT min(attempted_at)::date FROM connection_attempts WHERE outcome = 'success'), \
+                CURRENT_DATE - 1, \
+                INTERVAL '1 day') AS d \
+            WHERE NOT EXISTS (SELECT 1 FROM daily_stats_runs r WHERE r.day = d::date) \
+         ), stats AS ( \
+            INSERT INTO daily_stats \
+                (day, network_id, genesis, fork_id, client_name, client_version, nodes, ips) \
+            SELECT m.day, n.network_id, n.genesis, n.fork_id, \
+                   NULLIF(split_part(n.client, '/', 1), ''), \
+                   substring(n.client FROM '/v?([0-9]+\\.[0-9]+\\.[0-9]+)'), \
+                   count(DISTINCT a.node_id), count(DISTINCT a.ip) \
+            FROM missing m \
+            JOIN connection_attempts a ON a.outcome = 'success' \
+                 AND a.attempted_at >= m.day AND a.attempted_at < m.day + 1 \
+            JOIN nodes n ON n.id = a.node_id \
+            GROUP BY 1, 2, 3, 4, 5, 6 \
+            ON CONFLICT DO NOTHING \
+         ) \
+         INSERT INTO daily_stats_runs (day) SELECT day FROM missing \
+         ON CONFLICT DO NOTHING \
+         RETURNING day::text;",
+    )
+    .fetch_all(pool)
+    .await
 }
 
 // Subprotocol-specific disconnects (0x10) are the one case that most likely
@@ -636,7 +700,8 @@ async fn handle_incoming_connection(
     info!("Sending STATUS message done");
 
     let cap: Vec<(String, u32)> = serde_json::from_str(&capabilities).unwrap();
-    sqlx::query("INSERT INTO nodes (ip, tcp_port, id, network_id, fork_id, genesis, client, capabilities) VALUES ($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT (id) DO UPDATE SET network_id=$4, fork_id = $5, genesis=$6, client=$7, capabilities=$8;")
+    // last_ping_timestamp is the last successful handshake in either direction.
+    sqlx::query("INSERT INTO nodes (ip, tcp_port, id, network_id, fork_id, genesis, client, capabilities, last_ping_timestamp) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,NOW()) ON CONFLICT (id) DO UPDATE SET network_id=$4, fork_id = $5, genesis=$6, client=$7, capabilities=$8, last_ping_timestamp = NOW();")
         .bind(peer_addr.ip().to_string())
         .bind(peer_addr.port() as i32)
         .bind(&remote_id)

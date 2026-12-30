@@ -4,6 +4,8 @@ services:
     # build: https://github.com/cyber-coop/janus.git
     build: .
     container_name: janus
+    # Come back after a host reboot or a crash.
+    restart: unless-stopped
     pull_policy: never
     environment:
       RUST_LOG: janus=info
@@ -22,6 +24,7 @@ services:
   postgres:
     image: "postgres:18"
     container_name: postgres
+    restart: unless-stopped
     ports:
       - "5432:5432"
     environment:
