@@ -8,7 +8,8 @@ pub enum Errors {
     UnreachableNode,
     ConnectionRefused,
     Disconnect(DisconnectReason),
-    EIP8Error,
+    // Carries the underlying crypto/RLP error, e.g. a MAC mismatch.
+    EIP8Error(String),
     TimeOut,
     UnexpectedMessage(u8),
     UnreadablePayload(Vec<u8>),
@@ -21,7 +22,7 @@ impl fmt::Display for Errors {
             Errors::UnreachableNode => write!(f, "Unreachable node"),
             Errors::ConnectionRefused => write!(f, "Connection refused"),
             Errors::Disconnect(reason) => write!(f, "node disconnected: {}", reason),
-            Errors::EIP8Error => write!(f, "EIP8 error"),
+            Errors::EIP8Error(detail) => write!(f, "EIP8 error: {}", detail),
             Errors::TimeOut => write!(f, "Time Out error"),
             Errors::UnexpectedMessage(code) => {
                 write!(f, "Unexpected message type 0x{:02x} during handshake", code)
@@ -43,7 +44,7 @@ impl Errors {
             Errors::UnreachableNode => "unreachable",
             Errors::ConnectionRefused => "refused",
             Errors::Disconnect(_) => "disconnect",
-            Errors::EIP8Error => "handshake_error",
+            Errors::EIP8Error(_) => "handshake_error",
             Errors::TimeOut => "timeout",
             Errors::UnexpectedMessage(_) => "unexpected_message",
             Errors::UnreadablePayload(_) => "unreadable_payload",

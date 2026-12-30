@@ -334,7 +334,7 @@ fn log_connection_error(err: &errors::Errors) {
         | errors::Errors::ConnectionRefused => {
             trace!("{}", err);
         }
-        errors::Errors::EIP8Error
+        errors::Errors::EIP8Error(_)
         | errors::Errors::UnexpectedMessage(_)
         | errors::Errors::UnreadablePayload(_)
         | errors::Errors::Other(_) => {
@@ -374,7 +374,9 @@ async fn record_attempt(
                 _ => None,
             };
             let detail = match err {
-                errors::Errors::Other(_) | errors::Errors::UnexpectedMessage(_) => {
+                errors::Errors::Other(_)
+                | errors::Errors::UnexpectedMessage(_)
+                | errors::Errors::EIP8Error(_) => {
                     Some(err.to_string().chars().take(500).collect::<String>())
                 }
                 _ => None,
@@ -518,13 +520,13 @@ async fn handle_incoming_connection(
     let (payload, shared_mac_data) = utils::read_auth_eip8(stream).await?;
     let (remote_id, remote_nonce, ephemeral_shared_secret) =
         utils::verify_auth_eip8(&payload, &shared_mac_data, private_key, &ephemeral_privkey)
-            .map_err(|_| errors::Errors::EIP8Error)?;
+            .map_err(|err| errors::Errors::EIP8Error(err.to_string()))?;
     span.record("remote_id", hex::encode(&remote_id[0..6]));
     *node_id = Some(remote_id.clone());
 
     // Send Ack message
     let init_msg = utils::create_ack(&remote_id, &nonce, &ephemeral_privkey, &pad)
-        .map_err(|_| errors::Errors::EIP8Error)?;
+        .map_err(|err| errors::Errors::EIP8Error(err.to_string()))?;
     stream.write_all(&init_msg).await?;
 
     // Setup Frame
@@ -680,7 +682,7 @@ async fn handle_outgoing_connection(
     info!("Creating EIP8 Auth message");
     let init_msg =
         utils::create_auth_eip8(remote_id, &private_key, &nonce, &ephemeral_privkey, &pad)
-            .map_err(|_| errors::Errors::EIP8Error)?;
+            .map_err(|err| errors::Errors::EIP8Error(err.to_string()))?;
 
     // send the message
     info!("Sending EIP8 Auth message");
@@ -696,7 +698,7 @@ async fn handle_outgoing_connection(
     info!("ACK message received");
     let (_, remote_nonce, ephemeral_shared_secret) =
         utils::handle_ack_message(&payload, &shared_mac_data, &private_key, &ephemeral_privkey)
-            .map_err(|_| errors::Errors::EIP8Error)?;
+            .map_err(|err| errors::Errors::EIP8Error(err.to_string()))?;
 
     /******************
      *
