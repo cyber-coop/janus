@@ -24,7 +24,7 @@ impl fmt::Display for Errors {
             Errors::EIP8Error => write!(f, "EIP8 error"),
             Errors::TimeOut => write!(f, "Time Out error"),
             Errors::UnexpectedMessage(code) => {
-                write!(f, "Unexpected message type 0x{:02x}, expected HELLO", code)
+                write!(f, "Unexpected message type 0x{:02x} during handshake", code)
             }
             Errors::UnreadablePayload(payload) => {
                 write!(f, "Couldn't read payload {}", hex::encode(payload))

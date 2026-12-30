@@ -454,7 +454,14 @@ async fn read_peer_message(
     ingress_aes: &mut utils::Aes256Ctr64BE,
     expected: PeerMessage,
 ) -> Result<Vec<u8>, errors::Errors> {
-    let body = utils::read_message(stream, ingress_mac, ingress_aes).await?;
+    let mut body = utils::read_message(stream, ingress_mac, ingress_aes).await?;
+
+    // Some peers PING before sending their STATUS. We don't answer: the
+    // handshake is over long before they'd give up waiting for a PONG.
+    while matches!(expected, PeerMessage::Status) && matches!(body[0], 0x02 | 0x03) {
+        trace!("Skipping PING/PONG while waiting for STATUS");
+        body = utils::read_message(stream, ingress_mac, ingress_aes).await?;
+    }
 
     if body[0] == 0x01 {
         let compressed = matches!(expected, PeerMessage::Status);
@@ -466,8 +473,15 @@ async fn read_peer_message(
         return Err(errors::Errors::Disconnect(reason));
     }
 
-    if matches!(expected, PeerMessage::Hello) && body[0] != 0x80 {
-        trace!("message received is not HELLO");
+    let expected_id = match expected {
+        PeerMessage::Hello => 0x80,
+        PeerMessage::Status => 0x10,
+    };
+    if body[0] != expected_id {
+        trace!(
+            "expected message 0x{:02x}, got 0x{:02x}",
+            expected_id, body[0]
+        );
         return Err(errors::Errors::UnexpectedMessage(body[0]));
     }
 
@@ -780,14 +794,19 @@ async fn handle_outgoing_connection(
      *  wait for ours and time out otherwise, so after
      *  STATUS_WAIT we send ours anyway (issue #16).
      *
-     *  `readable()` consumes nothing: timing out here can't
-     *  leave half a frame read and break the MAC/AES state.
+     *  `peek()` waits for bytes that actually arrived and
+     *  consumes nothing, so timing out can't leave half a frame
+     *  read and break the MAC/AES state. (`readable()` looked
+     *  equivalent but returns at once while the socket is still
+     *  flagged readable from the HELLO read, so it never waited.)
      *
      ******************/
 
-    let theirs_first = tokio::time::timeout(STATUS_WAIT, stream.readable())
-        .await
-        .is_ok();
+    let mut first_byte = [0u8; 1];
+    let theirs_first = matches!(
+        tokio::time::timeout(STATUS_WAIT, stream.peek(&mut first_byte)).await,
+        Ok(Ok(n)) if n > 0
+    );
     if !theirs_first {
         info!("No STATUS yet, sending ours first");
         send_status(version, stream, &mut egress_mac, &mut egress_aes).await;

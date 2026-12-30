@@ -28,7 +28,7 @@ pub enum DisconnectReason {
     ClientQuitting,
     UnexpectedIdentity,
     SameIdentity,
-    PingTimeout,
+    ReadTimeout,
     SubprotocolError,
     Unknown(u8),
 }
@@ -47,7 +47,7 @@ impl From<u8> for DisconnectReason {
             0x08 => Self::ClientQuitting,
             0x09 => Self::UnexpectedIdentity,
             0x0A => Self::SameIdentity,
-            0x0B => Self::PingTimeout,
+            0x0B => Self::ReadTimeout,
             0x10 => Self::SubprotocolError,
             other => Self::Unknown(other),
         }
@@ -68,7 +68,7 @@ impl DisconnectReason {
             Self::ClientQuitting => 0x08,
             Self::UnexpectedIdentity => 0x09,
             Self::SameIdentity => 0x0A,
-            Self::PingTimeout => 0x0B,
+            Self::ReadTimeout => 0x0B,
             Self::SubprotocolError => 0x10,
             Self::Unknown(code) => code,
         }
@@ -89,7 +89,7 @@ impl std::fmt::Display for DisconnectReason {
             Self::ClientQuitting => "Client quitting",
             Self::UnexpectedIdentity => "Unexpected identity",
             Self::SameIdentity => "Identity is the same as this node",
-            Self::PingTimeout => "Ping timeout",
+            Self::ReadTimeout => "Timeout waiting for a message",
             Self::SubprotocolError => "Subprotocol-specific reason",
             Self::Unknown(reason) => return write!(f, "Unknown disconnect reason ({})", reason),
         };
@@ -244,15 +244,20 @@ pub fn parse_eth69_status_message(payload: &[u8]) -> Result<Status69, Box<dyn er
         return Err("empty or malformed STATUS".into());
     }
 
+    // Bor (Polygon) still sends the total difficulty right after the network
+    // ID, shifting every later field by one. The fork ID is the only list in
+    // the message, so find where it is to tell the two layouts apart.
+    let shift = if r.at(3)?.is_list() { 0 } else { 1 };
+
     let version: u32 = r.val_at(0)?;
     let network_id: u64 = r.val_at(1)?;
-    let genesis: Vec<u8> = r.val_at(2)?;
-    let forkidrlp = r.at(3)?;
+    let genesis: Vec<u8> = r.val_at(2 + shift)?;
+    let forkidrlp = r.at(3 + shift)?;
     let fork_hash: Vec<u8> = forkidrlp.val_at(0)?;
     let fork_next: u64 = forkidrlp.val_at(1)?;
-    let earliest: u32 = r.val_at(4)?;
-    let latest: u32 = r.val_at(5)?;
-    let latest_hash: Vec<u8> = r.val_at(6)?;
+    let earliest: u32 = r.val_at(4 + shift)?;
+    let latest: u32 = r.val_at(5 + shift)?;
+    let latest_hash: Vec<u8> = r.val_at(6 + shift)?;
 
     Ok(Status69 {
         version,
@@ -367,6 +372,51 @@ mod tests {
         );
         // an empty list still has no reason
         assert_eq!(parse_disconnect_message(&[0xc0], false), None);
+    }
+
+    fn eth69_status_fields() -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+        (vec![0xaa; 32], vec![0x22, 0xd5, 0x23, 0xb2], vec![0xbb; 32])
+    }
+
+    #[test]
+    fn parse_eth69_status_standard() {
+        let (genesis, fork_hash, latest_hash) = eth69_status_fields();
+        let msg = create_eth69_status_message(Status69 {
+            version: 69,
+            network_id: 1,
+            genesis: genesis.clone(),
+            fork_id: (fork_hash.clone(), 0),
+            earliest: 0,
+            latest: 99_906_077,
+            latest_hash,
+        });
+        let status = parse_eth69_status_message(&msg[1..]).unwrap();
+        assert_eq!((status.network_id, status.genesis), (1, genesis));
+        assert_eq!(status.fork_id, (fork_hash, 0));
+        assert_eq!(status.latest, 99_906_077);
+    }
+
+    #[test]
+    fn parse_eth69_status_bor_with_td() {
+        // Same layout as Polygon peers send: total difficulty after network ID
+        let (genesis, fork_hash, latest_hash) = eth69_status_fields();
+        let mut s = rlp::RlpStream::new_list(8);
+        s.append(&69_u32);
+        s.append(&137_u64);
+        s.append(&vec![0x5a_u8, 0x63, 0xd8, 0xac]); // td
+        s.append(&genesis);
+        s.begin_list(2);
+        s.append(&fork_hash);
+        s.append(&0_u64);
+        s.append(&99_906_077_u32);
+        s.append(&99_906_077_u32);
+        s.append(&latest_hash);
+        let compressed = snap::raw::Encoder::new().compress_vec(&s.out()).unwrap();
+
+        let status = parse_eth69_status_message(&compressed).unwrap();
+        assert_eq!((status.network_id, status.genesis), (137, genesis));
+        assert_eq!(status.fork_id, (fork_hash, 0));
+        assert_eq!(status.latest, 99_906_077);
     }
 
     #[test]
